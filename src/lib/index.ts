@@ -1,19 +1,36 @@
+// X API v2 Client (official API)
+export {
+  XApiV2Client,
+  resolveCredentials,
+  type XApiV2ClientOptions,
+  type Tweet,
+  type User,
+  type Media,
+  type ApiResponse,
+  type SearchResult,
+  type TweetData,
+  type GetTweetResult,
+  type UserResult,
+  type UserData,
+} from './x-api-v2-client.js';
+
+// Legacy GraphQL client (deprecated, kept for compatibility)
 export {
   type CookieExtractionResult,
   type CookieSource,
   extractCookiesFromChrome,
   extractCookiesFromFirefox,
   extractCookiesFromSafari,
-  resolveCredentials,
+  resolveCredentials as resolveLegacyCredentials,
   type TwitterCookies,
 } from './cookies.js';
 export { runtimeQueryIds } from './runtime-query-ids.js';
 export {
   type CurrentUserResult,
   type FollowingResult,
-  type GetTweetResult,
-  type SearchResult,
-  type TweetData,
+  type GetTweetResult as LegacyGetTweetResult,
+  type SearchResult as LegacySearchResult,
+  type TweetData as LegacyTweetData,
   TwitterClient,
   type TwitterClientOptions,
   type TwitterUser,

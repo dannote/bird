@@ -1,12 +1,12 @@
 {
-  "name": "@steipete/bird",
-  "version": "0.8.0",
-  "description": "CLI tool for tweeting and replying via Twitter/X GraphQL API",
+  "name": "@dannote/bird",
+  "version": "2.0.0",
+  "description": "CLI tool for X/Twitter using official API v2",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "bird": "dist/cli.js"
+    "bird": "dist/cli-v2.js"
   },
   "files": [
     "dist",
