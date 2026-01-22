@@ -1,10 +1,17 @@
 /**
  * X API v2 Client - Official Twitter/X API v2 implementation
- * Uses Bearer Token (App-Only) authentication for public endpoints
+ * Supports both App-Only (Bearer Token) and User Context (OAuth 1.0a) authentication
  */
 
+import OAuth from 'oauth-1.0a';
+import crypto from 'node:crypto';
+
 export interface XApiV2ClientOptions {
-  bearerToken: string;
+  bearerToken?: string;
+  apiKey?: string;
+  apiSecret?: string;
+  accessToken?: string;
+  accessTokenSecret?: string;
   timeoutMs?: number;
 }
 
@@ -158,6 +165,17 @@ export interface UserData {
   verified?: boolean;
 }
 
+export interface PostTweetResult {
+  success: boolean;
+  tweet?: { id: string; text: string };
+  error?: string;
+}
+
+export interface MutationResult {
+  success: boolean;
+  error?: string;
+}
+
 const API_BASE = 'https://api.twitter.com/2';
 
 const DEFAULT_TWEET_FIELDS = [
@@ -190,22 +208,52 @@ const DEFAULT_MEDIA_FIELDS = ['media_key', 'type', 'url', 'preview_image_url', '
 const DEFAULT_EXPANSIONS = ['author_id', 'referenced_tweets.id', 'attachments.media_keys'].join(',');
 
 export class XApiV2Client {
-  private bearerToken: string;
+  private bearerToken?: string;
+  private oauth?: OAuth;
+  private accessToken?: { key: string; secret: string };
   private timeoutMs?: number;
+  private cachedUserId?: string;
 
   constructor(options: XApiV2ClientOptions) {
-    if (!options.bearerToken) {
-      throw new Error('Bearer token is required');
+    if (!options.bearerToken && !(options.apiKey && options.apiSecret && options.accessToken && options.accessTokenSecret)) {
+      throw new Error('Either bearerToken or OAuth 1.0a credentials (apiKey, apiSecret, accessToken, accessTokenSecret) are required');
     }
+    
     this.bearerToken = options.bearerToken;
     this.timeoutMs = options.timeoutMs;
+
+    if (options.apiKey && options.apiSecret) {
+      this.oauth = new OAuth({
+        consumer: { key: options.apiKey, secret: options.apiSecret },
+        signature_method: 'HMAC-SHA1',
+        hash_function(baseString, key) {
+          return crypto.createHmac('sha1', key).update(baseString).digest('base64');
+        },
+      });
+      
+      if (options.accessToken && options.accessTokenSecret) {
+        this.accessToken = { key: options.accessToken, secret: options.accessTokenSecret };
+      }
+    }
   }
 
-  private getHeaders(): Record<string, string> {
-    return {
-      Authorization: `Bearer ${this.bearerToken}`,
-      'Content-Type': 'application/json',
-    };
+  private hasUserContext(): boolean {
+    return !!(this.oauth && this.accessToken);
+  }
+
+  private getAuthHeaders(url: string, method: string): Record<string, string> {
+    if (this.oauth && this.accessToken) {
+      const authHeader = this.oauth.toHeader(
+        this.oauth.authorize({ url, method }, this.accessToken)
+      );
+      return { Authorization: authHeader.Authorization };
+    }
+    
+    if (this.bearerToken) {
+      return { Authorization: `Bearer ${this.bearerToken}` };
+    }
+    
+    throw new Error('No authentication configured');
   }
 
   private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
@@ -222,24 +270,40 @@ export class XApiV2Client {
     }
   }
 
-  private async request<T>(endpoint: string, params?: Record<string, string>): Promise<ApiResponse<T>> {
+  private async request<T>(
+    endpoint: string, 
+    params?: Record<string, string>,
+    options: { method?: string; body?: unknown; requireUserContext?: boolean } = {}
+  ): Promise<ApiResponse<T>> {
+    const { method = 'GET', body, requireUserContext = false } = options;
+    
+    if (requireUserContext && !this.hasUserContext()) {
+      return { errors: [{ title: 'Auth Error', detail: 'This endpoint requires OAuth 1.0a User Context', type: 'auth_error' }] };
+    }
+
     const url = new URL(`${API_BASE}${endpoint}`);
-    if (params) {
+    if (params && method === 'GET') {
       for (const [key, value] of Object.entries(params)) {
         if (value) url.searchParams.set(key, value);
       }
     }
 
+    const headers: Record<string, string> = {
+      ...this.getAuthHeaders(url.toString(), method),
+      'Content-Type': 'application/json',
+    };
+
     const response = await this.fetchWithTimeout(url.toString(), {
-      method: 'GET',
-      headers: this.getHeaders(),
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
     });
 
     if (!response.ok) {
       const text = await response.text();
       try {
         const error = JSON.parse(text);
-        return { errors: [{ title: 'HTTP Error', detail: error.detail || text, type: 'http_error', status: response.status }] };
+        return { errors: [{ title: 'HTTP Error', detail: error.detail || error.error || text, type: 'http_error', status: response.status }] };
       } catch {
         return { errors: [{ title: 'HTTP Error', detail: text, type: 'http_error', status: response.status }] };
       }
@@ -285,6 +349,16 @@ export class XApiV2Client {
     };
   }
 
+  private hasCriticalError(response: ApiResponse<unknown>): boolean {
+    if (!response.errors || response.errors.length === 0) return false;
+    if (response.data) return false;
+    return response.errors.some(e => !e.detail?.includes('Could not find'));
+  }
+
+  private getErrorMessage(response: ApiResponse<unknown>): string {
+    return response.errors?.map((e) => e.detail).join(', ') || 'Unknown error';
+  }
+
   private transformUser(user: User): UserData {
     return {
       id: user.id,
@@ -300,9 +374,10 @@ export class XApiV2Client {
     };
   }
 
+  // ==================== READ OPERATIONS ====================
+
   /**
    * Search recent tweets (last 7 days)
-   * App-only auth supports this endpoint
    */
   async searchRecentTweets(
     query: string,
@@ -325,20 +400,12 @@ export class XApiV2Client {
 
     const response = await this.request<Tweet[]>('/tweets/search/recent', params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
-
-    return {
-      success: true,
-      tweets,
-      nextCursor: response.meta?.next_token,
-    };
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
   }
 
   /**
@@ -354,37 +421,23 @@ export class XApiV2Client {
 
     const response = await this.request<Tweet>(`/tweets/${tweetId}`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     if (!response.data) {
-      return {
-        success: false,
-        error: 'Tweet not found',
-      };
+      return { success: false, error: 'Tweet not found' };
     }
 
-    return {
-      success: true,
-      tweet: this.transformTweet(response.data, response.includes),
-    };
+    return { success: true, tweet: this.transformTweet(response.data, response.includes) };
   }
 
   /**
    * Get multiple tweets by IDs (up to 100)
    */
   async getTweets(tweetIds: string[]): Promise<{ success: boolean; tweets?: TweetData[]; error?: string }> {
-    if (tweetIds.length === 0) {
-      return { success: true, tweets: [] };
-    }
-
-    if (tweetIds.length > 100) {
-      return { success: false, error: 'Maximum 100 tweet IDs allowed' };
-    }
+    if (tweetIds.length === 0) return { success: true, tweets: [] };
+    if (tweetIds.length > 100) return { success: false, error: 'Maximum 100 tweet IDs allowed' };
 
     const params: Record<string, string> = {
       ids: tweetIds.join(','),
@@ -396,15 +449,11 @@ export class XApiV2Client {
 
     const response = await this.request<Tweet[]>('/tweets', params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
-
     return { success: true, tweets };
   }
 
@@ -413,66 +462,51 @@ export class XApiV2Client {
    */
   async getUserByUsername(username: string): Promise<UserResult> {
     const cleanUsername = username.replace(/^@/, '');
-
-    const params: Record<string, string> = {
-      'user.fields': DEFAULT_USER_FIELDS,
-    };
-
+    const params: Record<string, string> = { 'user.fields': DEFAULT_USER_FIELDS };
     const response = await this.request<User>(`/users/by/username/${cleanUsername}`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
-    if (!response.data) {
-      return {
-        success: false,
-        error: 'User not found',
-      };
-    }
-
-    return {
-      success: true,
-      user: this.transformUser(response.data),
-    };
+    if (!response.data) return { success: false, error: 'User not found' };
+    return { success: true, user: this.transformUser(response.data) };
   }
 
   /**
    * Get user by ID
    */
   async getUserById(userId: string): Promise<UserResult> {
-    const params: Record<string, string> = {
-      'user.fields': DEFAULT_USER_FIELDS,
-    };
-
+    const params: Record<string, string> = { 'user.fields': DEFAULT_USER_FIELDS };
     const response = await this.request<User>(`/users/${userId}`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
-    if (!response.data) {
-      return {
-        success: false,
-        error: 'User not found',
-      };
+    if (!response.data) return { success: false, error: 'User not found' };
+    return { success: true, user: this.transformUser(response.data) };
+  }
+
+  /**
+   * Get current authenticated user (requires User Context)
+   */
+  async getMe(): Promise<UserResult> {
+    const params: Record<string, string> = { 'user.fields': DEFAULT_USER_FIELDS };
+    const response = await this.request<User>('/users/me', params, { requireUserContext: true });
+
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
-    return {
-      success: true,
-      user: this.transformUser(response.data),
-    };
+    if (!response.data) return { success: false, error: 'User not found' };
+    
+    this.cachedUserId = response.data.id;
+    return { success: true, user: this.transformUser(response.data) };
   }
 
   /**
    * Get user's tweets (timeline)
-   * Note: Requires user context for private accounts
    */
   async getUserTweets(
     userId: string,
@@ -492,34 +526,21 @@ export class XApiV2Client {
       expansions: DEFAULT_EXPANSIONS,
     };
 
-    if (excludes.length > 0) {
-      params.exclude = excludes.join(',');
-    }
-
-    if (nextToken) {
-      params.pagination_token = nextToken;
-    }
+    if (excludes.length > 0) params.exclude = excludes.join(',');
+    if (nextToken) params.pagination_token = nextToken;
 
     const response = await this.request<Tweet[]>(`/users/${userId}/tweets`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
-
-    return {
-      success: true,
-      tweets,
-      nextCursor: response.meta?.next_token,
-    };
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
   }
 
   /**
-   * Get tweets mentioning a user
+   * Get tweets mentioning a user (requires User Context for own mentions)
    */
   async getUserMentions(
     userId: string,
@@ -535,26 +556,16 @@ export class XApiV2Client {
       expansions: DEFAULT_EXPANSIONS,
     };
 
-    if (nextToken) {
-      params.pagination_token = nextToken;
-    }
+    if (nextToken) params.pagination_token = nextToken;
 
-    const response = await this.request<Tweet[]>(`/users/${userId}/mentions`, params);
+    const response = await this.request<Tweet[]>(`/users/${userId}/mentions`, params, { requireUserContext: true });
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
-
-    return {
-      success: true,
-      tweets,
-      nextCursor: response.meta?.next_token,
-    };
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
   }
 
   /**
@@ -571,26 +582,16 @@ export class XApiV2Client {
       'user.fields': DEFAULT_USER_FIELDS,
     };
 
-    if (nextToken) {
-      params.pagination_token = nextToken;
-    }
+    if (nextToken) params.pagination_token = nextToken;
 
     const response = await this.request<User[]>(`/users/${userId}/followers`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const users = (response.data || []).map((u) => this.transformUser(u));
-
-    return {
-      success: true,
-      users,
-      nextCursor: response.meta?.next_token,
-    };
+    return { success: true, users, nextCursor: response.meta?.next_token };
   }
 
   /**
@@ -607,34 +608,369 @@ export class XApiV2Client {
       'user.fields': DEFAULT_USER_FIELDS,
     };
 
-    if (nextToken) {
-      params.pagination_token = nextToken;
-    }
+    if (nextToken) params.pagination_token = nextToken;
 
     const response = await this.request<User[]>(`/users/${userId}/following`, params);
 
-    if (response.errors && response.errors.length > 0) {
-      return {
-        success: false,
-        error: response.errors.map((e) => e.detail).join(', '),
-      };
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
     }
 
     const users = (response.data || []).map((u) => this.transformUser(u));
+    return { success: true, users, nextCursor: response.meta?.next_token };
+  }
 
-    return {
-      success: true,
-      users,
-      nextCursor: response.meta?.next_token,
+  /**
+   * Get reverse chronological home timeline (requires User Context)
+   */
+  async getHomeTimeline(
+    options: { maxResults?: number; nextToken?: string } = {},
+  ): Promise<SearchResult> {
+    const { maxResults = 10, nextToken } = options;
+
+    // Get user ID if not cached
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success || !meResult.user) {
+        return { success: false, error: meResult.error || 'Could not get current user' };
+      }
+    }
+
+    const params: Record<string, string> = {
+      max_results: String(Math.min(Math.max(maxResults, 1), 100)),
+      'tweet.fields': DEFAULT_TWEET_FIELDS,
+      'user.fields': DEFAULT_USER_FIELDS,
+      'media.fields': DEFAULT_MEDIA_FIELDS,
+      expansions: DEFAULT_EXPANSIONS,
     };
+
+    if (nextToken) params.pagination_token = nextToken;
+
+    const response = await this.request<Tweet[]>(
+      `/users/${this.cachedUserId}/reverse_chronological_timeline`,
+      params,
+      { requireUserContext: true }
+    );
+
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
+    }
+
+    const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
+  }
+
+  /**
+   * Get user's liked tweets (requires User Context)
+   */
+  async getLikedTweets(
+    userId: string,
+    options: { maxResults?: number; nextToken?: string } = {},
+  ): Promise<SearchResult> {
+    const { maxResults = 10, nextToken } = options;
+
+    const params: Record<string, string> = {
+      max_results: String(Math.min(Math.max(maxResults, 10), 100)),
+      'tweet.fields': DEFAULT_TWEET_FIELDS,
+      'user.fields': DEFAULT_USER_FIELDS,
+      'media.fields': DEFAULT_MEDIA_FIELDS,
+      expansions: DEFAULT_EXPANSIONS,
+    };
+
+    if (nextToken) params.pagination_token = nextToken;
+
+    const response = await this.request<Tweet[]>(`/users/${userId}/liked_tweets`, params, { requireUserContext: true });
+
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
+    }
+
+    const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
+  }
+
+  /**
+   * Get user's bookmarks (requires User Context)
+   */
+  async getBookmarks(
+    options: { maxResults?: number; nextToken?: string } = {},
+  ): Promise<SearchResult> {
+    const { maxResults = 10, nextToken } = options;
+
+    // Get user ID if not cached
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success || !meResult.user) {
+        return { success: false, error: meResult.error || 'Could not get current user' };
+      }
+    }
+
+    const params: Record<string, string> = {
+      max_results: String(Math.min(Math.max(maxResults, 1), 100)),
+      'tweet.fields': DEFAULT_TWEET_FIELDS,
+      'user.fields': DEFAULT_USER_FIELDS,
+      'media.fields': DEFAULT_MEDIA_FIELDS,
+      expansions: DEFAULT_EXPANSIONS,
+    };
+
+    if (nextToken) params.pagination_token = nextToken;
+
+    const response = await this.request<Tweet[]>(
+      `/users/${this.cachedUserId}/bookmarks`,
+      params,
+      { requireUserContext: true }
+    );
+
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
+    }
+
+    const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
+  }
+
+  // ==================== WRITE OPERATIONS (require User Context) ====================
+
+  /**
+   * Post a new tweet
+   */
+  async postTweet(text: string, options: { replyTo?: string; quoteTweetId?: string } = {}): Promise<PostTweetResult> {
+    const body: Record<string, unknown> = { text };
+    
+    if (options.replyTo) {
+      body.reply = { in_reply_to_tweet_id: options.replyTo };
+    }
+    
+    if (options.quoteTweetId) {
+      body.quote_tweet_id = options.quoteTweetId;
+    }
+
+    const response = await this.request<{ id: string; text: string }>(
+      '/tweets',
+      undefined,
+      { method: 'POST', body, requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    if (!response.data) {
+      return { success: false, error: 'Failed to create tweet' };
+    }
+
+    return { success: true, tweet: response.data };
+  }
+
+  /**
+   * Delete a tweet
+   */
+  async deleteTweet(tweetId: string): Promise<MutationResult> {
+    const response = await this.request<{ deleted: boolean }>(
+      `/tweets/${tweetId}`,
+      undefined,
+      { method: 'DELETE', requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: response.data?.deleted ?? false };
+  }
+
+  /**
+   * Like a tweet
+   */
+  async likeTweet(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ liked: boolean }>(
+      `/users/${this.cachedUserId}/likes`,
+      undefined,
+      { method: 'POST', body: { tweet_id: tweetId }, requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: response.data?.liked ?? false };
+  }
+
+  /**
+   * Unlike a tweet
+   */
+  async unlikeTweet(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ liked: boolean }>(
+      `/users/${this.cachedUserId}/likes/${tweetId}`,
+      undefined,
+      { method: 'DELETE', requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: !(response.data?.liked ?? true) };
+  }
+
+  /**
+   * Retweet a tweet
+   */
+  async retweet(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ retweeted: boolean }>(
+      `/users/${this.cachedUserId}/retweets`,
+      undefined,
+      { method: 'POST', body: { tweet_id: tweetId }, requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: response.data?.retweeted ?? false };
+  }
+
+  /**
+   * Remove a retweet
+   */
+  async unretweet(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ retweeted: boolean }>(
+      `/users/${this.cachedUserId}/retweets/${tweetId}`,
+      undefined,
+      { method: 'DELETE', requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: !(response.data?.retweeted ?? true) };
+  }
+
+  /**
+   * Bookmark a tweet
+   */
+  async bookmark(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ bookmarked: boolean }>(
+      `/users/${this.cachedUserId}/bookmarks`,
+      undefined,
+      { method: 'POST', body: { tweet_id: tweetId }, requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: response.data?.bookmarked ?? false };
+  }
+
+  /**
+   * Remove a bookmark
+   */
+  async unbookmark(tweetId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ bookmarked: boolean }>(
+      `/users/${this.cachedUserId}/bookmarks/${tweetId}`,
+      undefined,
+      { method: 'DELETE', requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: !(response.data?.bookmarked ?? true) };
+  }
+
+  /**
+   * Follow a user
+   */
+  async follow(targetUserId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ following: boolean; pending_follow: boolean }>(
+      `/users/${this.cachedUserId}/following`,
+      undefined,
+      { method: 'POST', body: { target_user_id: targetUserId }, requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: response.data?.following ?? response.data?.pending_follow ?? false };
+  }
+
+  /**
+   * Unfollow a user
+   */
+  async unfollow(targetUserId: string): Promise<MutationResult> {
+    if (!this.cachedUserId) {
+      const meResult = await this.getMe();
+      if (!meResult.success) return { success: false, error: meResult.error };
+    }
+
+    const response = await this.request<{ following: boolean }>(
+      `/users/${this.cachedUserId}/following/${targetUserId}`,
+      undefined,
+      { method: 'DELETE', requireUserContext: true }
+    );
+
+    if (response.errors && response.errors.length > 0) {
+      return { success: false, error: response.errors.map((e) => e.detail).join(', ') };
+    }
+
+    return { success: !(response.data?.following ?? true) };
   }
 }
 
 /**
  * Resolve credentials from environment
  */
-export function resolveCredentials(): { bearerToken?: string } {
+export function resolveCredentials(): {
+  bearerToken?: string;
+  apiKey?: string;
+  apiSecret?: string;
+  accessToken?: string;
+  accessTokenSecret?: string;
+} {
   return {
     bearerToken: process.env.X_BEARER_TOKEN || process.env.TWITTER_BEARER_TOKEN,
+    apiKey: process.env.X_API_KEY || process.env.TWITTER_API_KEY,
+    apiSecret: process.env.X_API_SECRET || process.env.TWITTER_API_SECRET,
+    accessToken: process.env.X_ACCESS_TOKEN || process.env.TWITTER_ACCESS_TOKEN,
+    accessTokenSecret: process.env.X_ACCESS_TOKEN_SECRET || process.env.TWITTER_ACCESS_TOKEN_SECRET,
   };
 }

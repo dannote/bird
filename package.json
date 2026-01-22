@@ -37,8 +37,10 @@
   "dependencies": {
     "@steipete/sweet-cookie": "0.1.0",
     "commander": "^14.0.2",
+    "crypto-js": "^4.2.0",
     "json5": "^2.2.3",
-    "kleur": "^4.1.5"
+    "kleur": "^4.1.5",
+    "oauth-1.0a": "^2.2.6"
   },
   "pnpm": {
     "patchedDependencies": {
