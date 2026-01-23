@@ -292,6 +292,39 @@ program
   });
 
 program
+  .command('list-timeline <listId>')
+  .description('Get tweets from a list')
+  .option('-n, --count <number>', 'Number of results', '20')
+  .option('--json', 'Output as JSON')
+  .option('--cursor <token>', 'Pagination cursor')
+  .action(async (listId: string, opts) => {
+    const cleanListId = listId.includes('/') ? listId.split('/').pop()! : listId;
+    const client = getClient();
+    
+    const result = await client.getListTweets(cleanListId, {
+      maxResults: parseInt(opts.count, 10),
+      nextToken: opts.cursor,
+    });
+
+    if (!result.success) {
+      console.error(`Error: ${result.error}`);
+      process.exit(1);
+    }
+
+    if (opts.json) {
+      console.log(JSON.stringify({ tweets: result.tweets, nextCursor: result.nextCursor }, null, 2));
+    } else {
+      for (const tweet of result.tweets || []) {
+        formatTweet(tweet);
+        console.log('---');
+      }
+      if (result.nextCursor) {
+        console.log(`\nNext page: bird list-timeline "${cleanListId}" --cursor ${result.nextCursor}`);
+      }
+    }
+  });
+
+program
   .command('home')
   .description('Get home timeline (requires OAuth 1.0a)')
   .option('-n, --count <number>', 'Number of results', '20')

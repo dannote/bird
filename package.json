@@ -1,7 +1,7 @@
 {
-  "name": "@dannote/bird",
-  "version": "2.0.0",
-  "description": "CLI tool for X/Twitter using official API v2",
+  "name": "@dannote/bird-premium",
+  "version": "1.0.0",
+  "description": "X/Twitter CLI using official paid API v2",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

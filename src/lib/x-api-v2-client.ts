@@ -621,6 +621,35 @@ export class XApiV2Client {
   }
 
   /**
+   * Get tweets from a list
+   */
+  async getListTweets(
+    listId: string,
+    options: { maxResults?: number; nextToken?: string } = {},
+  ): Promise<SearchResult> {
+    const { maxResults = 10, nextToken } = options;
+
+    const params: Record<string, string> = {
+      max_results: String(Math.min(Math.max(maxResults, 1), 100)),
+      'tweet.fields': DEFAULT_TWEET_FIELDS,
+      'user.fields': DEFAULT_USER_FIELDS,
+      'media.fields': DEFAULT_MEDIA_FIELDS,
+      expansions: DEFAULT_EXPANSIONS,
+    };
+
+    if (nextToken) params.pagination_token = nextToken;
+
+    const response = await this.request<Tweet[]>(`/lists/${listId}/tweets`, params);
+
+    if (this.hasCriticalError(response)) {
+      return { success: false, error: this.getErrorMessage(response) };
+    }
+
+    const tweets = (response.data || []).map((t) => this.transformTweet(t, response.includes));
+    return { success: true, tweets, nextCursor: response.meta?.next_token };
+  }
+
+  /**
    * Get reverse chronological home timeline (requires User Context)
    */
   async getHomeTimeline(
